@@ -1,5 +1,5 @@
-// Pump.fun 6H Paper Sprint - Conservative Momentum Bot v5
-// High R:R (30% target, 8% stop) with v2-level selectivity
+// Pump.fun 6H Paper Sprint - Conservative Momentum Bot v6
+// v2 entry criteria, trailing stops only (let winners run), wider hard stop
 
 import { runBot, LAMPORTS_PER_SOL, type BotState, type Batch, type OrderInput, type Pubkey, type ChainEvent, type Mark } from './vendor/makefun-bot.ts';
 
@@ -28,7 +28,6 @@ interface Held {
   invested: number;
   exiting: boolean;
   filled: boolean;
-  tookProfit: boolean;
   lastValue: number;
 }
 
@@ -48,7 +47,7 @@ const tapeOf = (mint: Pubkey): Tape => {
   return t;
 };
 
-// v2-style entry criteria (got 32% win rate)
+// v2 entry criteria (got 32% win rate)
 const entrySignal = (t: Tape, now: number, rqSol: number): boolean => {
   if (rqSol < 5 || rqSol > 30) return false;
   if (t.created === null || now - t.created < 100) return false;
@@ -157,7 +156,7 @@ await runBot({
     const cap = state.hello.caps.max_orders_per_batch;
     const tx = Number(state.txFeeLamports()) / LAMPORTS;
 
-    // Exits: profit target 30%, hard stop 8%, trailing after 35%
+    // Exits: trailing stop only (arm at 10%, trail 25%), hard stop 15%, fade, max hold
     for (const [mint, h] of held) {
       const pos = state.positions.get(mint);
       const curve = state.curves.get(mint);
@@ -183,24 +182,19 @@ await runBot({
       let exit = h.exiting;
       const ret = value / cost - 1;
       
-      // Profit target: 30% gain
-      if (!exit && ret >= 0.30 && !h.tookProfit) {
-        h.tookProfit = true;
-        exit = true;
-      }
-      // Hard stop: 8% loss
-      if (!exit && ret <= -0.08) exit = true;
-      // Trailing stop after 35% gain: trail 25% from peak
-      if (!exit && h.tookProfit && h.peakValue >= cost * 1.35 && value < h.peakValue * 0.75) exit = true;
-      // Fade
+      // Hard stop: 15% loss
+      if (!exit && ret <= -0.15) exit = true;
+      // Trailing stop: arm at 10% gain, trail 25% from peak
+      if (!exit && h.peakValue >= cost * 1.10 && value < h.peakValue * 0.75) exit = true;
+      // Fade: net flow turns negative over 10 slots
       if (!exit) {
         const t = tapeOf(mint);
-        if (flow(t, now, 8) < -30) exit = true;
+        if (flow(t, now, 10) < -30) exit = true;
       }
       // Big sell pressure
       if (!exit && bigSell.has(mint)) exit = true;
-      // Max hold: 300 slots
-      if (!exit && now - h.opened > 300) exit = true;
+      // Max hold: 400 slots
+      if (!exit && now - h.opened > 400) exit = true;
       if (!exit) continue;
       
       h.exiting = true;
@@ -243,7 +237,7 @@ await runBot({
         exposure += amount;
         
         const price = Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
-        held.set(mint, { opened: now, peakValue: 0, invested: amount, exiting: false, filled: false, tookProfit: false, lastValue: 0 });
+        held.set(mint, { opened: now, peakValue: 0, invested: amount, exiting: false, filled: false, lastValue: 0 });
         t.entries++;
         slotsLeft--;
         break;

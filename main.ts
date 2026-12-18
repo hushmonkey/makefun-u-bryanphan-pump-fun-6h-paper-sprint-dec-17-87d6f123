@@ -1,11 +1,10 @@
-// Pump.fun 6H Paper Sprint - Pilot Momentum Strategy (adapted from kit baseline)
-// Optimized for pumpfun-forward-6h window with net_pnl scoring
+// Pump.fun 6H Paper Sprint - Conservative Momentum Strategy
+// Simplified: fewer trades, tighter risk, hold winners longer
 
 import { LAMPORTS_PER_SOL, runBot, type BotState, type Batch, type OrderInput, type Pubkey } from './vendor/makefun-bot.ts';
 
 const LAMPORTS = 1e9;
 const CURVE_FEE = 0.0125;
-const BPS_PER_UNIT = 10_000;
 
 interface Trade {
   slot: number;
@@ -32,64 +31,61 @@ interface Held {
   lastValue: number;
 }
 
-interface Signal {
-  ok: boolean;
-}
+interface Signal { ok: boolean; }
 
-// Pilot DEFAULT_PARAMS from kit baseline
+// Ultra-conservative parameters
 const P = {
-  window: 30,
-  minNetSol: 1,
-  minBuys: 3,
-  minBuyers: 5,
-  minPriceUp: 0.05,
-  maxPriceUp: 1.5,
-  accel: 1,
-  nearHigh: 0.95,
-  maxBuyerShare: 1,
-  minRqSol: 2,
-  maxRqSol: 60,
-  minAge: 500,
-  stakeSol: 2,
+  window: 40,
+  minNetSol: 3,
+  minBuys: 8,
+  minBuyers: 8,
+  minPriceUp: 0.15,
+  maxPriceUp: 0.6,
+  accel: 1.5,
+  nearHigh: 0.98,
+  maxBuyerShare: 0.6,
+  minRqSol: 10,
+  maxRqSol: 25,
+  minAge: 800,
+  stakeSol: 0.5,
   minBuySol: 0.01,
-  buySlipBps: 1500,
-  stopLoss: 0.2,
-  trail: 0.3,
-  trailArm: 0.05,
-  fadeWindow: 15,
-  fadeNetSol: 1000,
-  bigSellSol: 1000,
-  maxHold: 1500,
-  cooldown: 150,
-  maxEntries: 2,
-  pyramid: true,
-  rideRqSol: 1000,
+  buySlipBps: 1000,
+  stopLoss: 0.1,
+  trail: 0.2,
+  trailArm: 0.03,
+  fadeWindow: 20,
+  fadeNetSol: 200,
+  bigSellSol: 300,
+  maxHold: 2000,
+  cooldown: 300,
+  maxEntries: 1,
+  pyramid: false,
+  rideRqSol: 500,
   breakoutWindow: 0,
   breakoutNear: 1,
-  maxChunkSol: 1000,
-  holdIfUp: 1000,
+  maxChunkSol: 500,
+  holdIfUp: 500,
   initialSol: 0.05,
-  addSol: 0.2,
+  addSol: 0,
   addStep: 0,
-  addIfUp: -1,
+  addIfUp: 0,
   addNetSol: 0,
-  maxMain: 5,
-  targetCoins: 25,
-  targetFills: 240,
-  paceSecs: 14_400,
+  maxMain: 3,
+  targetCoins: 15,
+  targetFills: 100,
+  paceSecs: 10_000,
   probeSol: 0.01,
-  maxProbes: 1,
-  maxExposureSol: 6,
+  maxProbes: 0,
+  maxExposureSol: 2,
 };
 
 const tapes = new Map<Pubkey, Tape>();
 const held = new Map<Pubkey, Held>();
-const probes = new Map<Pubkey, boolean>(); // false=buying, true=selling
 let myFills = 0;
 const myCoins = new Set<Pubkey>();
 let firstTime: number | null = null;
 let lastTime: number | null = null;
-const KEEP = Math.max(P.window, P.fadeWindow, P.breakoutWindow) + 5;
+const KEEP = Math.max(P.window, P.fadeWindow) + 5;
 
 function tapeOf(mint: Pubkey): Tape {
   let t = tapes.get(mint);
@@ -129,11 +125,6 @@ function entrySignal(t: Tape, now: number, rqSol: number): Signal {
   if (netNew <= 0 || netNew < P.accel * netOld) return no;
   let top = 0; for (const v of byUser.values()) if (v > top) top = v;
   if (top > P.maxBuyerShare * buySol) return no;
-  if (P.breakoutWindow > 0) {
-    let longHigh = 0;
-    for (const tr of t.trades) if (tr.slot > now - P.breakoutWindow && tr.price > longHigh) longHigh = tr.price;
-    if (last < longHigh * P.breakoutNear) return no;
-  }
   return { ok: true };
 }
 
@@ -153,7 +144,6 @@ await runBot({
     const bigSell = new Set<Pubkey>();
     const traded = new Set<Pubkey>();
 
-    // Track our fills and coins
     for (const f of batch.fills) {
       if (f.status === 'filled' && !f.client_id.startsWith('_')) {
         myFills++;
@@ -161,7 +151,6 @@ await runBot({
       }
     }
 
-    // Process events
     for (const e of batch.events) {
       if (e.block_time !== null) {
         if (firstTime === null) firstTime = e.block_time;
@@ -178,7 +167,6 @@ await runBot({
       }
     }
 
-    // Trim old trades
     for (const mint of traded) {
       const t = tapes.get(mint)!;
       let cut = 0;
@@ -194,7 +182,7 @@ await runBot({
     const cap = state.hello.caps.max_orders_per_batch;
     const tx = Number(state.txFeeLamports()) / LAMPORTS;
 
-    // Exits first
+    // Exits
     for (const [mint, h] of held) {
       const pos = state.positions.get(mint);
       const curve = state.curves.get(mint);
@@ -211,7 +199,6 @@ await runBot({
       const mk = marks.get(mint);
       const vq = mk ? Number(mk.virtual_quote_reserves) : Number(curve.virtual_quote_reserves);
       const vt = mk ? Number(mk.virtual_token_reserves) : Number(curve.virtual_token_reserves);
-      const rqSol = (mk ? Number(mk.real_quote_reserves) : Number(curve.real_quote_reserves)) / LAMPORTS;
       const tokens = Number(pos.token_amount);
       const value = ((tokens * vq) / (vt + tokens) / LAMPORTS) * (1 - CURVE_FEE) - tx;
       const cost = Number(pos.cost_lamports) / LAMPORTS;
@@ -219,11 +206,10 @@ await runBot({
       h.lastValue = value;
       let exit = h.exiting;
       const t = tapeOf(mint);
-      const riding = rqSol >= P.rideRqSol;
       if (!exit && value < cost * (1 - P.stopLoss)) exit = true;
-      if (!exit && !riding && h.peakValue >= cost * (1 + P.trailArm) && value < h.peakValue * (1 - P.trail)) exit = true;
-      if (!exit && !riding && flow(t, now, P.fadeWindow) < -P.fadeNetSol) exit = true;
-      if (!exit && !riding && bigSell.has(mint)) exit = true;
+      if (!exit && h.peakValue >= cost * (1 + P.trailArm) && value < h.peakValue * (1 - P.trail)) exit = true;
+      if (!exit && flow(t, now, P.fadeWindow) < -P.fadeNetSol) exit = true;
+      if (!exit && bigSell.has(mint)) exit = true;
       if (!exit && now - h.opened > P.maxHold && value < cost * (1 + P.holdIfUp)) exit = true;
       if (!exit) continue;
       h.exiting = true;
@@ -236,18 +222,7 @@ await runBot({
       orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10_000 });
     }
 
-    // Probe round trips: sell as soon as buy lands
-    for (const [mint, selling] of probes) {
-      const pos = state.positions.get(mint);
-      const curve = state.curves.get(mint);
-      if (pos === undefined) { if (!pendingByMint.has(mint)) probes.delete(mint); continue; }
-      if (curve === undefined || curve.complete || pendingByMint.has(mint)) continue;
-      if (orders.length >= cap) break;
-      orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10_000 });
-      if (!selling) probes.set(mint, true);
-    }
-
-    // Entries and adds
+    // Entries (no pyramiding, no probes)
     let free = Number(state.freeCashLamports()) / LAMPORTS;
     let slotsLeft = state.hello.caps.max_open_positions - state.committedPositionCount();
     let mainLeft = P.maxMain - held.size;
@@ -258,65 +233,27 @@ await runBot({
       if (orders.length >= cap) break;
       const curve = state.curves.get(mint);
       if (curve === undefined || curve.complete) continue;
-      if (pendingByMint.has(mint) || probes.has(mint)) continue;
+      if (pendingByMint.has(mint)) continue;
       const t = tapes.get(mint)!;
       const h = held.get(mint);
-      const price = Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
+      if (h !== undefined) continue; // No pyramiding
+      if (slotsLeft <= 0 || mainLeft <= 0) continue;
+      if (t.entries >= P.maxEntries || now - t.lastExit < P.cooldown) continue;
       const rqSol = Number(curve.real_quote_reserves) / LAMPORTS;
-      let want: number;
-      if (h === undefined) {
-        if (slotsLeft <= 0 || mainLeft <= 0) continue;
-        if (t.entries >= P.maxEntries || now - t.lastExit < P.cooldown) continue;
-        if (!entrySignal(t, now, rqSol).ok) continue;
-        want = Math.min(P.initialSol, P.stakeSol);
-      } else {
-        if (!P.pyramid || h.exiting || !h.filled || h.invested >= P.stakeSol - P.minBuySol) continue;
-        const pos = state.positions.get(mint);
-        if (pos === undefined) continue;
-        if (price < h.lastAddPrice * (1 + P.addStep)) continue;
-        if (h.lastValue < Number(pos.cost_lamports) / LAMPORTS * (1 + P.addIfUp)) continue;
-        if (flow(t, now, P.window) < P.addNetSol) continue;
-        if (rqSol > P.maxRqSol) continue;
-        want = Math.min(P.addSol, P.stakeSol - h.invested);
-      }
+      if (!entrySignal(t, now, rqSol).ok) continue;
+      const price = Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
       const capSol = Math.floor(Number(state.maxBuyLamports(mint))) / LAMPORTS;
-      let amount = Math.min(capSol, want, P.maxChunkSol, P.maxExposureSol - exposure);
+      let amount = Math.min(capSol, P.initialSol, P.maxExposureSol - exposure);
       if (amount > free - tx) amount = free - tx;
       if (amount < P.minBuySol) continue;
       const lamports = BigInt(Math.floor(amount * LAMPORTS));
       orders.push({ side: 'buy', mint, quote_lamports: lamports, max_slippage_bps: P.buySlipBps });
       free -= amount + tx;
       exposure += amount;
-      if (h === undefined) {
-        held.set(mint, { opened: now, peakValue: 0, invested: amount, exiting: false, filled: false, lastAddPrice: price, lastValue: 0 });
-        t.entries++; slotsLeft--; mainLeft--;
-      } else {
-        h.invested += amount;
-        h.lastAddPrice = price;
-      }
+      held.set(mint, { opened: now, peakValue: 0, invested: amount, exiting: false, filled: false, lastAddPrice: price, lastValue: 0 });
+      t.entries++; slotsLeft--; mainLeft--;
     }
 
-    // Guardrail pacing: open probe when fills/coins lag pace
-    if (probes.size < P.maxProbes && slotsLeft > 0 && firstTime !== null && lastTime !== null) {
-      const pace = Math.min(1, (lastTime - firstTime) / P.paceSecs);
-      const needCoins = myCoins.size < Math.ceil(P.targetCoins * pace);
-      const needFills = myFills < Math.ceil(P.targetFills * pace);
-      if (needCoins || needFills) {
-        const minRq = (P.probeSol * BPS_PER_UNIT) / state.hello.caps.max_order_bps_of_real_reserve;
-        for (const mint of traded) {
-          if (orders.length >= cap || probes.size >= P.maxProbes) break;
-          if (held.has(mint) || probes.has(mint) || pendingByMint.has(mint) || state.positions.has(mint)) continue;
-          if (needCoins && !needFills && myCoins.has(mint)) continue;
-          const curve = state.curves.get(mint);
-          if (curve === undefined || curve.complete) continue;
-          if (Number(curve.real_quote_reserves) / LAMPORTS < minRq * 1.5) continue;
-          if (free < P.probeSol + 2 * tx) break;
-          orders.push({ side: 'buy', mint, quote_lamports: BigInt(Math.floor(P.probeSol * LAMPORTS)), max_slippage_bps: P.buySlipBps });
-          probes.set(mint, false);
-          free -= P.probeSol + tx;
-        }
-      }
-    }
     return orders;
   },
 });

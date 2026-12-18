@@ -47,7 +47,7 @@ const P = {
   minRqSol: 10,
   maxRqSol: 25,
   minAge: 800,
-  stakeSol: 0.5,
+  stakeSol: 0.8,
   minBuySol: 0.01,
   buySlipBps: 1000,
   stopLoss: 0.1,
@@ -59,24 +59,24 @@ const P = {
   maxHold: 2000,
   cooldown: 300,
   maxEntries: 1,
-  pyramid: false,
+  pyramid: true,
   rideRqSol: 500,
   breakoutWindow: 0,
   breakoutNear: 1,
   maxChunkSol: 500,
   holdIfUp: 500,
   initialSol: 0.05,
-  addSol: 0,
-  addStep: 0,
-  addIfUp: 0,
-  addNetSol: 0,
+  addSol: 0.15,
+  addStep: 0.002,
+  addIfUp: 0.1,
+  addNetSol: 1,
   maxMain: 3,
   targetCoins: 15,
   targetFills: 100,
   paceSecs: 10_000,
   probeSol: 0.01,
   maxProbes: 0,
-  maxExposureSol: 2,
+  maxExposureSol: 3,
 };
 
 const tapes = new Map<Pubkey, Tape>();
@@ -222,7 +222,7 @@ await runBot({
       orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10_000 });
     }
 
-    // Entries (no pyramiding, no probes)
+    // Entries and pyramiding
     let free = Number(state.freeCashLamports()) / LAMPORTS;
     let slotsLeft = state.hello.caps.max_open_positions - state.committedPositionCount();
     let mainLeft = P.maxMain - held.size;
@@ -236,22 +236,39 @@ await runBot({
       if (pendingByMint.has(mint)) continue;
       const t = tapes.get(mint)!;
       const h = held.get(mint);
-      if (h !== undefined) continue; // No pyramiding
-      if (slotsLeft <= 0 || mainLeft <= 0) continue;
-      if (t.entries >= P.maxEntries || now - t.lastExit < P.cooldown) continue;
-      const rqSol = Number(curve.real_quote_reserves) / LAMPORTS;
-      if (!entrySignal(t, now, rqSol).ok) continue;
       const price = Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
+      const rqSol = Number(curve.real_quote_reserves) / LAMPORTS;
+      let want: number;
+      if (h === undefined) {
+        if (slotsLeft <= 0 || mainLeft <= 0) continue;
+        if (t.entries >= P.maxEntries || now - t.lastExit < P.cooldown) continue;
+        if (!entrySignal(t, now, rqSol).ok) continue;
+        want = Math.min(P.initialSol, P.stakeSol);
+      } else {
+        if (!P.pyramid || h.exiting || !h.filled || h.invested >= P.stakeSol - P.minBuySol) continue;
+        const pos = state.positions.get(mint);
+        if (pos === undefined) continue;
+        if (price < h.lastAddPrice * (1 + P.addStep)) continue;
+        if (h.lastValue < Number(pos.cost_lamports) / LAMPORTS * (1 + P.addIfUp)) continue;
+        if (flow(t, now, P.window) < P.addNetSol) continue;
+        if (rqSol > P.maxRqSol) continue;
+        want = Math.min(P.addSol, P.stakeSol - h.invested);
+      }
       const capSol = Math.floor(Number(state.maxBuyLamports(mint))) / LAMPORTS;
-      let amount = Math.min(capSol, P.initialSol, P.maxExposureSol - exposure);
+      let amount = Math.min(capSol, want, P.maxChunkSol, P.maxExposureSol - exposure);
       if (amount > free - tx) amount = free - tx;
       if (amount < P.minBuySol) continue;
       const lamports = BigInt(Math.floor(amount * LAMPORTS));
       orders.push({ side: 'buy', mint, quote_lamports: lamports, max_slippage_bps: P.buySlipBps });
       free -= amount + tx;
       exposure += amount;
-      held.set(mint, { opened: now, peakValue: 0, invested: amount, exiting: false, filled: false, lastAddPrice: price, lastValue: 0 });
-      t.entries++; slotsLeft--; mainLeft--;
+      if (h === undefined) {
+        held.set(mint, { opened: now, peakValue: 0, invested: amount, exiting: false, filled: false, lastAddPrice: price, lastValue: 0 });
+        t.entries++; slotsLeft--; mainLeft--;
+      } else {
+        h.invested += amount;
+        h.lastAddPrice = price;
+      }
     }
 
     return orders;

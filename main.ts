@@ -187,7 +187,7 @@ await runBot({
       if (!exit && !h.partialTaken && ret >= 0.20) {
         h.partialTaken = true;
         if (orders.length >= cap) continue;
-        const sellAmount = BigInt(tokens / 2);
+        const sellAmount = BigInt(Math.floor(tokens / 2));
         if (sellAmount > 0n) {
           orders.push({ side: 'sell', mint, token_amount: sellAmount, max_slippage_bps: 10_000 });
         }

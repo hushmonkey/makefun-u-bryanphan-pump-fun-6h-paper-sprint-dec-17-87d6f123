@@ -1,5 +1,5 @@
-// Pump.fun 6H Paper Sprint - Conservative Momentum Bot v9
-// v2 entry, trailing stop (arm 8%, trail 25%), hard stop 10%, NO fixed profit target
+// Pump.fun 6H Paper Sprint - Conservative Momentum Bot v10
+// v2 entry, trailing stop (arm 5%, trail 30%), hard stop 12%, NO profit target
 
 import { runBot, LAMPORTS_PER_SOL, type BotState, type Batch, type OrderInput, type Pubkey, type ChainEvent, type Mark } from './vendor/makefun-bot.ts';
 
@@ -156,7 +156,7 @@ await runBot({
     const cap = state.hello.caps.max_orders_per_batch;
     const tx = Number(state.txFeeLamports()) / LAMPORTS;
 
-    // Exits: trailing stop only (arm 8%, trail 25%), hard stop 10%, fade, max hold
+    // Exits: trailing stop (arm 5%, trail 30%), hard stop 12%, fade, max hold
     for (const [mint, h] of held) {
       const pos = state.positions.get(mint);
       const curve = state.curves.get(mint);
@@ -182,10 +182,10 @@ await runBot({
       let exit = h.exiting;
       const ret = value / cost - 1;
       
-      // Hard stop: 10% loss
-      if (!exit && ret <= -0.10) exit = true;
-      // Trailing stop: arm at 8% gain (like v2 trailArm), trail 25% from peak
-      if (!exit && h.peakValue >= cost * 1.08 && value < h.peakValue * 0.75) exit = true;
+      // Hard stop: 12% loss
+      if (!exit && ret <= -0.12) exit = true;
+      // Trailing stop: arm at 5% gain (v2 trailArm), trail 30% from peak (v2 trail)
+      if (!exit && h.peakValue >= cost * 1.05 && value < h.peakValue * 0.70) exit = true;
       // Fade: net flow turns negative over 10 slots
       if (!exit) {
         const t = tapeOf(mint);

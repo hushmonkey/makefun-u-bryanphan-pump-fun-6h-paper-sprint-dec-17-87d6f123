@@ -1,5 +1,5 @@
-// Pump.fun 6H Paper Sprint - Conservative Momentum Bot v7
-// v2 entry, partial profit at 20%, trail remainder, hard stop 12%
+// Pump.fun 6H Paper Sprint - Conservative Momentum Bot v8
+// v2 entry, trailing stop only (arm 15%, trail 25%), hard stop 12%
 
 import { runBot, LAMPORTS_PER_SOL, type BotState, type Batch, type OrderInput, type Pubkey, type ChainEvent, type Mark } from './vendor/makefun-bot.ts';
 
@@ -28,7 +28,6 @@ interface Held {
   invested: number;
   exiting: boolean;
   filled: boolean;
-  partialTaken: boolean;
   lastValue: number;
 }
 
@@ -157,7 +156,7 @@ await runBot({
     const cap = state.hello.caps.max_orders_per_batch;
     const tx = Number(state.txFeeLamports()) / LAMPORTS;
 
-    // Exits: partial profit at 20% (sell 50%), trail rest (arm 15%, trail 25%), hard stop 12%
+    // Exits: trailing stop only (arm at 15%, trail 25%), hard stop 12%, fade, max hold
     for (const [mint, h] of held) {
       const pos = state.positions.get(mint);
       const curve = state.curves.get(mint);
@@ -183,23 +182,11 @@ await runBot({
       let exit = h.exiting;
       const ret = value / cost - 1;
       
-      // Partial profit at 20%: sell 50% of position
-      if (!exit && !h.partialTaken && ret >= 0.20) {
-        h.partialTaken = true;
-        if (orders.length >= cap) continue;
-        const sellAmount = BigInt(Math.floor(tokens / 2));
-        if (sellAmount > 0n) {
-          orders.push({ side: 'sell', mint, token_amount: sellAmount, max_slippage_bps: 10_000 });
-        }
-        continue; // Don't exit fully, let rest run
-      }
       // Hard stop: 12% loss
       if (!exit && ret <= -0.12) exit = true;
-      // Trailing stop on remainder: arm at 15% gain, trail 25% from peak
-      if (!exit && h.partialTaken && h.peakValue >= cost * 1.15 && value < h.peakValue * 0.75) exit = true;
-      // Trailing stop if no partial taken yet: arm at 25%, trail 25%
-      if (!exit && !h.partialTaken && h.peakValue >= cost * 1.25 && value < h.peakValue * 0.75) exit = true;
-      // Fade: net flow turns negative
+      // Trailing stop: arm at 15% gain, trail 25% from peak
+      if (!exit && h.peakValue >= cost * 1.15 && value < h.peakValue * 0.75) exit = true;
+      // Fade: net flow turns negative over 10 slots
       if (!exit) {
         const t = tapeOf(mint);
         if (flow(t, now, 10) < -30) exit = true;
@@ -220,7 +207,7 @@ await runBot({
       orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10_000 });
     }
 
-    // Entries: v2 style, max 1 position at a time
+    // Entries: v2 style, max 1 position at a time, slightly smaller position
     let free = Number(state.freeCashLamports()) / LAMPORTS;
     let slotsLeft = state.hello.caps.max_open_positions - state.committedPositionCount();
     let exposure = 0;
@@ -238,9 +225,9 @@ await runBot({
         const rqSol = Number(curve.real_quote_reserves) / LAMPORTS;
         if (!entrySignal(t, now, rqSol)) continue;
         
-        // Position: 0.1 SOL
+        // Position: 0.08 SOL (slightly smaller to reduce fee drag)
         const capSol = Math.floor(Number(state.maxBuyLamports(mint))) / LAMPORTS;
-        let amount = Math.min(capSol, 0.1, 0.5 - exposure);
+        let amount = Math.min(capSol, 0.08, 0.5 - exposure);
         if (amount > free - tx) amount = free - tx;
         if (amount < 0.02) continue;
         
@@ -250,7 +237,7 @@ await runBot({
         exposure += amount;
         
         const price = Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
-        held.set(mint, { opened: now, peakValue: 0, invested: amount, exiting: false, filled: false, partialTaken: false, lastValue: 0 });
+        held.set(mint, { opened: now, peakValue: 0, invested: amount, exiting: false, filled: false, lastValue: 0 });
         t.entries++;
         slotsLeft--;
         break;

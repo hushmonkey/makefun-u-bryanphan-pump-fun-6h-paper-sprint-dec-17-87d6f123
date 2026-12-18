@@ -1,5 +1,5 @@
-// Pump.fun 6H Paper Sprint - Conservative Momentum Bot v3
-// Very selective, high R:R, quick profit-taking for positive net PnL
+// Pump.fun 6H Paper Sprint - Conservative Momentum Bot v4
+// Balanced selectivity with good R:R for positive net PnL
 
 import { runBot, LAMPORTS_PER_SOL, type BotState, type Batch, type OrderInput, type Pubkey, type ChainEvent, type Mark } from './vendor/makefun-bot.ts';
 
@@ -48,14 +48,13 @@ const tapeOf = (mint: Pubkey): Tape => {
   return t;
 };
 
-// Ultra-strict entry - only the very best momentum
+// Balanced entry - selective but gets enough trades
 const entrySignal = (t: Tape, now: number, rqSol: number): boolean => {
-  // Only curves with decent but not excessive liquidity
-  if (rqSol < 10 || rqSol > 20) return false;
-  if (t.created === null || now - t.created < 200) return false; // More mature
+  if (rqSol < 6 || rqSol > 30) return false;
+  if (t.created === null || now - t.created < 100) return false;
   
-  const from = now - 30;
-  const mid = now - 15;
+  const from = now - 20;
+  const mid = now - 10;
   let buySol = 0;
   let sellSol = 0;
   let buys = 0;
@@ -84,28 +83,28 @@ const entrySignal = (t: Tape, now: number, rqSol: number): boolean => {
     last = tr.price;
   }
   
-  if (buys < 10) return false;
-  if (byUser.size < 15) return false; // Many distinct buyers
+  if (buys < 6) return false;
+  if (byUser.size < 10) return false;
   const net = buySol - sellSol;
-  if (net < 5) return false; // Strong net buying
+  if (net < 3) return false;
   if (startPrice <= 0) return false;
   const up = last / startPrice - 1;
-  if (up < 0.15 || up > 0.6) return false; // Clear uptrend, not parabolic
-  if (last < high * 0.99) return false; // At or near high
-  if (netNew <= 0 || netNew < 3 * netOld) return false; // Strong acceleration
+  if (up < 0.10 || up > 0.7) return false;
+  if (last < high * 0.98) return false;
+  if (netNew <= 0 || netNew < 2 * netOld) return false;
   
   let top = 0;
   for (const v of byUser.values()) if (v > top) top = v;
-  if (top > 0.3 * buySol) return false; // No whale dominance
+  if (top > 0.4 * buySol) return false;
   
-  // Check recent flow is strongly positive
+  // Recent flow check
   let recentNet = 0;
   for (let i = t.trades.length - 1; i >= 0; i--) {
     const tr = t.trades[i]!;
-    if (tr.slot <= now - 10) break;
+    if (tr.slot <= now - 8) break;
     recentNet += tr.buy ? tr.sol : -tr.sol;
   }
-  if (recentNet < 2) return false; // Must have strong recent buying
+  if (recentNet < 1) return false;
   
   return true;
 };
@@ -127,9 +126,7 @@ await runBot({
     const traded = new Set<Pubkey>();
 
     for (const f of batch.fills) {
-      if (f.status === 'filled' && !f.client_id.startsWith('_')) {
-        // Track fills if needed
-      }
+      if (f.status === 'filled' && !f.client_id.startsWith('_')) {}
     }
 
     for (const e of batch.events) {
@@ -169,7 +166,7 @@ await runBot({
     const cap = state.hello.caps.max_orders_per_batch;
     const tx = Number(state.txFeeLamports()) / LAMPORTS;
 
-    // Exits: profit target 35%, hard stop 10%, trailing after 40%
+    // Exits: profit target 25%, hard stop 10%, trailing after 30%
     for (const [mint, h] of held) {
       const pos = state.positions.get(mint);
       const curve = state.curves.get(mint);
@@ -195,24 +192,24 @@ await runBot({
       let exit = h.exiting;
       const ret = value / cost - 1;
       
-      // Profit target: 35% gain
-      if (!exit && ret >= 0.35 && !h.tookProfit) {
+      // Profit target: 25% gain
+      if (!exit && ret >= 0.25 && !h.tookProfit) {
         h.tookProfit = true;
         exit = true;
       }
       // Hard stop: 10% loss
       if (!exit && ret <= -0.10) exit = true;
-      // Trailing stop after 40% gain: trail 30% from peak
-      if (!exit && h.tookProfit && h.peakValue >= cost * 1.4 && value < h.peakValue * 0.7) exit = true;
-      // Fade: net flow turns negative over 8 slots
+      // Trailing stop after 30% gain: trail 25% from peak
+      if (!exit && h.tookProfit && h.peakValue >= cost * 1.3 && value < h.peakValue * 0.75) exit = true;
+      // Fade: net flow turns negative
       if (!exit) {
         const t = tapeOf(mint);
-        if (flow(t, now, 8) < -30) exit = true;
+        if (flow(t, now, 8) < -20) exit = true;
       }
       // Big sell pressure
       if (!exit && bigSell.has(mint)) exit = true;
-      // Max hold: 250 slots
-      if (!exit && now - h.opened > 250) exit = true;
+      // Max hold: 300 slots
+      if (!exit && now - h.opened > 300) exit = true;
       if (!exit) continue;
       
       h.exiting = true;
@@ -225,13 +222,12 @@ await runBot({
       orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10_000 });
     }
 
-    // Entries: extremely selective, max 1 position at a time
+    // Entries: balanced, max 1 position at a time
     let free = Number(state.freeCashLamports()) / LAMPORTS;
     let slotsLeft = state.hello.caps.max_open_positions - state.committedPositionCount();
     let exposure = 0;
     for (const [mint, h] of held) exposure += Math.max(h.invested, Number(state.positions.get(mint)?.cost_lamports ?? 0n) / LAMPORTS);
 
-    // Only trade when we have NO positions and very low exposure
     if (slotsLeft > 0 && held.size === 0 && exposure === 0) {
       for (const mint of traded) {
         if (orders.length >= cap) break;
@@ -239,16 +235,16 @@ await runBot({
         if (curve === undefined || curve.complete) continue;
         if (pendingByMint.has(mint)) continue;
         const t = tapes.get(mint)!;
-        if (t.entries >= 1 || now - t.lastExit < 400) continue; // Long cooldown
+        if (t.entries >= 1 || now - t.lastExit < 250) continue;
         
         const rqSol = Number(curve.real_quote_reserves) / LAMPORTS;
         if (!entrySignal(t, now, rqSol)) continue;
         
-        // Position: 0.15 SOL (larger since we're very selective)
+        // Position: 0.1 SOL
         const capSol = Math.floor(Number(state.maxBuyLamports(mint))) / LAMPORTS;
-        let amount = Math.min(capSol, 0.15, 0.5 - exposure);
+        let amount = Math.min(capSol, 0.1, 0.5 - exposure);
         if (amount > free - tx) amount = free - tx;
-        if (amount < 0.03) continue;
+        if (amount < 0.02) continue;
         
         const lamports = BigInt(Math.floor(amount * LAMPORTS));
         orders.push({ side: 'buy', mint, quote_lamports: lamports, max_slippage_bps: 2000 });
@@ -259,8 +255,6 @@ await runBot({
         held.set(mint, { opened: now, peakValue: 0, invested: amount, exiting: false, filled: false, tookProfit: false, lastValue: 0 });
         t.entries++;
         slotsLeft--;
-        
-        // Only ONE entry per batch
         break;
       }
     }

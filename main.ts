@@ -1,5 +1,5 @@
-// Pump.fun 6H Paper Sprint - Conservative Momentum Bot v4
-// Balanced selectivity with good R:R for positive net PnL
+// Pump.fun 6H Paper Sprint - Conservative Momentum Bot v5
+// High R:R (30% target, 8% stop) with v2-level selectivity
 
 import { runBot, LAMPORTS_PER_SOL, type BotState, type Batch, type OrderInput, type Pubkey, type ChainEvent, type Mark } from './vendor/makefun-bot.ts';
 
@@ -48,9 +48,9 @@ const tapeOf = (mint: Pubkey): Tape => {
   return t;
 };
 
-// Balanced entry - selective but gets enough trades
+// v2-style entry criteria (got 32% win rate)
 const entrySignal = (t: Tape, now: number, rqSol: number): boolean => {
-  if (rqSol < 6 || rqSol > 30) return false;
+  if (rqSol < 5 || rqSol > 30) return false;
   if (t.created === null || now - t.created < 100) return false;
   
   const from = now - 20;
@@ -83,28 +83,19 @@ const entrySignal = (t: Tape, now: number, rqSol: number): boolean => {
     last = tr.price;
   }
   
-  if (buys < 6) return false;
-  if (byUser.size < 10) return false;
+  if (buys < 5) return false;
+  if (byUser.size < 8) return false;
   const net = buySol - sellSol;
-  if (net < 3) return false;
+  if (net < 2) return false;
   if (startPrice <= 0) return false;
   const up = last / startPrice - 1;
-  if (up < 0.10 || up > 0.7) return false;
+  if (up < 0.08 || up > 1.0) return false;
   if (last < high * 0.98) return false;
   if (netNew <= 0 || netNew < 2 * netOld) return false;
   
   let top = 0;
   for (const v of byUser.values()) if (v > top) top = v;
-  if (top > 0.4 * buySol) return false;
-  
-  // Recent flow check
-  let recentNet = 0;
-  for (let i = t.trades.length - 1; i >= 0; i--) {
-    const tr = t.trades[i]!;
-    if (tr.slot <= now - 8) break;
-    recentNet += tr.buy ? tr.sol : -tr.sol;
-  }
-  if (recentNet < 1) return false;
+  if (top > 0.5 * buySol) return false;
   
   return true;
 };
@@ -166,7 +157,7 @@ await runBot({
     const cap = state.hello.caps.max_orders_per_batch;
     const tx = Number(state.txFeeLamports()) / LAMPORTS;
 
-    // Exits: profit target 25%, hard stop 10%, trailing after 30%
+    // Exits: profit target 30%, hard stop 8%, trailing after 35%
     for (const [mint, h] of held) {
       const pos = state.positions.get(mint);
       const curve = state.curves.get(mint);
@@ -192,19 +183,19 @@ await runBot({
       let exit = h.exiting;
       const ret = value / cost - 1;
       
-      // Profit target: 25% gain
-      if (!exit && ret >= 0.25 && !h.tookProfit) {
+      // Profit target: 30% gain
+      if (!exit && ret >= 0.30 && !h.tookProfit) {
         h.tookProfit = true;
         exit = true;
       }
-      // Hard stop: 10% loss
-      if (!exit && ret <= -0.10) exit = true;
-      // Trailing stop after 30% gain: trail 25% from peak
-      if (!exit && h.tookProfit && h.peakValue >= cost * 1.3 && value < h.peakValue * 0.75) exit = true;
-      // Fade: net flow turns negative
+      // Hard stop: 8% loss
+      if (!exit && ret <= -0.08) exit = true;
+      // Trailing stop after 35% gain: trail 25% from peak
+      if (!exit && h.tookProfit && h.peakValue >= cost * 1.35 && value < h.peakValue * 0.75) exit = true;
+      // Fade
       if (!exit) {
         const t = tapeOf(mint);
-        if (flow(t, now, 8) < -20) exit = true;
+        if (flow(t, now, 8) < -30) exit = true;
       }
       // Big sell pressure
       if (!exit && bigSell.has(mint)) exit = true;
@@ -222,7 +213,7 @@ await runBot({
       orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10_000 });
     }
 
-    // Entries: balanced, max 1 position at a time
+    // Entries: v2 style, max 1 position at a time
     let free = Number(state.freeCashLamports()) / LAMPORTS;
     let slotsLeft = state.hello.caps.max_open_positions - state.committedPositionCount();
     let exposure = 0;
@@ -235,7 +226,7 @@ await runBot({
         if (curve === undefined || curve.complete) continue;
         if (pendingByMint.has(mint)) continue;
         const t = tapes.get(mint)!;
-        if (t.entries >= 1 || now - t.lastExit < 250) continue;
+        if (t.entries >= 1 || now - t.lastExit < 200) continue;
         
         const rqSol = Number(curve.real_quote_reserves) / LAMPORTS;
         if (!entrySignal(t, now, rqSol)) continue;
